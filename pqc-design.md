@@ -1,10 +1,10 @@
 # Post-Quantum Cryptography for Sigstore
 
-This document is a read-only copy of the design document on
+This document is the source of truth for the Sigstore PQC design. To propose a change, open a pull request.
+The design was originally written in
 [Google Docs](https://docs.google.com/document/d/1g3WQk4JSwQ26MGwB-Kkhu8ylrPF5JnE4v62d2tDC2xY/edit?tab=t.0#heading=h.nggvg4888mfa)
-(join [sigstore-dev](https://groups.google.com/g/sigstore-dev) to view, do not request access).
-We will make a best effort to keep it in sync with the original document, though the source of truth will
-be the original document for the time being.
+(join [sigstore-dev](https://groups.google.com/g/sigstore-dev) to view, do not request access),
+and that copy is no longer actively updated.
 
 ## Executive Summary
 
@@ -20,6 +20,14 @@ This document outlines a revised design that streamlines the signing and verific
 * **Standards Alignment:** Adopting proposed C2SP specifications for transparent signature formats and identity-based transparency logging.
 
 Ultimately, this design provides a resilient, scalable, and simplified path forward for post-quantum artifact signing.
+
+## Status
+
+The leaf format may change until the [identity-based transparency log spec](https://github.com/C2SP/C2SP/pull/244) is final, and the v2 bundle format may change with it. Do not use v2 bundles in production before then.
+
+A PQC instance is running in staging. There is no production PQC instance yet.
+
+Work on PQC support in the SDKs is ongoing.
 
 ## Background
 
@@ -37,7 +45,7 @@ To support post-quantum cryptography for Sigstore, which we'll refer to as "PQC 
 
 ### Do not break existing users
 
-Any changes will not affect existing users in any way. Users will opt in to PQC support. Concretely, this will mean an independent infrastructure stack and new signing and verification APIs in client SDKs.
+Any changes will not affect existing users in any way. SDK users will opt in to PQC support, and applications built on the SDKs can choose their own defaults (discussed more [below](#migration-for-the-public-instance)). Concretely, this will mean an independent infrastructure stack and new signing and verification APIs in client SDKs.
 
 ### Do not break users again
 
@@ -224,11 +232,11 @@ To support PQC in Rekor and minimize the log leaf, we will implement an [identit
 
 Rekor will accept identity tokens and public keys/signatures as credentials.
 
-We will build on sigstore/rekor-tiles with a v3 module.
+We will build on sigstore/rekor-tiles. The identity log is part of the existing v2 module, and signing configs list it as API version 3. There may be a v3 module once the API is finalized.
 
 We will design a solution for private PKIs alongside the initial MVP (discussed more [below](#private-deployments)), based on customer needs. This will include support for certificates and signed timestamps issued from a separate set of services. Rekor will not include support for certificates as credentials since we do not have a known customer need where a public key or identity token cannot directly be used as the credential.
 
-Sigstore clients will support ML-DSA and the proposed simplified signing and verification flow. The client specification and conformance suite will be updated. A Sigstore client may choose to implement a new SDK, or integrate support into the existing SDK as long as the APIs between the two flows cannot be intermingled.
+Sigstore clients will support ML-DSA and the proposed simplified signing and verification flow. The [client specification](client-spec.md), [algorithm registry](algorithm-registry.md) and conformance suite will be updated. A Sigstore client may choose to implement a new SDK, or integrate support into the existing SDK as long as the APIs between the two flows cannot be intermingled.
 
 A public-good instance will be deployed as an independent infrastructure stack. A new TUF root will be issued signed with ML-DSA root keys. A client will opt into this infrastructure stack by configuring their client to use the PQC TUF repository, which will include the URLs for the new infrastructure distributed via a signing configuration file and ML-DSA public keys for logs and witnesses distributed via a trust root file.
 
@@ -247,97 +255,121 @@ These architecture changes present a number of tradeoffs. Some of these tradeoff
 
 This design will focus on the infrastructure changes and changes to Go clients (sigstore-go, Cosign). Additional clients are encouraged to create their own design documents. Each client is expected to use a well-tested and vetted ML-DSA implementation.
 
+### ML-DSA parameter sets
+
+The public instance will use ML-DSA-44, including for its TUF root keys. [c2sp.org/signed-note](https://c2sp.org/signed-note) only supports ML-DSA-44, so the log and witnesses can't sign checkpoints with ML-DSA-65 or ML-DSA-87.
+
+Signatures that aren't logged don't have this limitation. Private deployments may choose ML-DSA-44, ML-DSA-65 or ML-DSA-87 when using the managed key or PKI signing paths.
+
 ### sigstore/sigstore
 
-We will add support for ML-DSA in the [`signature` package](https://github.com/sigstore/sigstore/tree/main/pkg/signature) using [filippo.io/mldsa](https://pkg.go.dev/filippo.io/mldsa), which implements the [proposed crypto/mldsa API](https://go.dev/issue/77626) and exports the `crypto/internal/fips140/mldsa` package. `crypto/mldsa` is expected to land in Go 1.27, at which point we will switch to directly calling the upstream API.
+The [`signature` package](https://github.com/sigstore/sigstore/tree/main/pkg/signature) supports ML-DSA using [`crypto/mldsa`](https://pkg.go.dev/crypto/mldsa), which was added in Go 1.27.
 
-Note that until support lands upstream, we will have to add special handling for PKIX marshaling as defined in [RFC9881](https://datatracker.ietf.org/doc/html/rfc9881). We will update functions like [`UnmarshalPEMToPublicKey`](https://github.com/sigstore/sigstore/blob/311895e7870187320e47337734a9c321c0a8819c/pkg/cryptoutils/publickey.go#L50) to conditionally call either `x509.ParsePKIXPublicKey` or an internal package for parsing ML-DSA keys. Upstream support [will land in Go 1.27](https://github.com/golang/go/issues/78888).
+Go 1.27 also supports the [RFC9881](https://datatracker.ietf.org/doc/html/rfc9881) identifiers in `crypto/x509`, so ML-DSA public keys and certificates are parsed with the standard library.
 
-We will need a utility to parse ML-DSA signed JWTs for OpenID Connect tokens, following the [ML-DSA JOSE specification](https://datatracker.ietf.org/doc/rfc9964/). go-jose [plans](https://github.com/go-jose/go-jose/issues/194) to implement support eventually, at which point we can remove any custom utilities.
-
-We will temporarily update the [certificate utilities](https://github.com/sigstore/sigstore/blob/main/pkg/cryptoutils/certificate.go) to parse ML-DSA signed X.509 certificates to support [private deployments](#private-deployments), though depending on timing, we may simply wait until Go 1.27 lands with support for RFC9881 identifiers in `crypto/x509` to avoid maintaining a temporary fork.
+For ML-DSA signed JWTs, go-jose supports the [ML-DSA JOSE specification](https://datatracker.ietf.org/doc/rfc9964/) as of [v4.1.9](https://github.com/go-jose/go-jose/releases/tag/v4.1.9).
 
 ### Rekor
 
-We will create a new Rekor v3 module in sigstore/rekor-tiles that supports a single log leaf format as defined in the [identity-based transparency log spec](https://github.com/C2SP/C2SP/pull/244). Concurrently, we would like to standardize this specification in C2SP, and are collaborating with Sigsum on a unified leaf format. Leave any comments on the overall specification on the GitHub issue. We summarize the proposal and include details on the Sigstore-specific leaf.
+The Rekor identity log is a separate server in the sigstore/rekor-tiles v2 module, started with the `serve-identity` command. There may be a v3 module once the API is finalized. The identity log supports a single log leaf format as defined in the [identity-based transparency log spec](https://github.com/C2SP/C2SP/pull/244). Concurrently, we would like to standardize this specification in C2SP, and are collaborating with Sigsum on a unified leaf format. Leave any comments on the overall specification on the GitHub issue. We summarize the proposal and include details on the Sigstore-specific leaf.
 
 To mitigate log poisoning and minimize log leaf size, the log leaf will be composed of a list of hashes:
 
 ```
 0x01 ||
-Hash(root of trust) ||
+Hash(ReceiptType || leaf owner) ||
 Hash(message) ||
-Hash(Hash(key1)) || Hash(Hash(value1)) ||
-Hash(Hash(key2)) || Hash(Hash(value2)) ||
+Hash(Hash(name1)) || Hash(Hash(value1)) ||
+Hash(Hash(name2)) || Hash(Hash(value2)) ||
 ... ||
-Hash(Hash(keyN)) || Hash(Hash(valueN)) ||
-H(receipt)
+Hash(Hash(nameN)) || Hash(Hash(valueN)) ||
+Hash(receipt)
 ```
 
-`message` is a pre-hashing scheme for some data to sign, `root of trust` is the credential issuer (e.g. OIDC identity issuer, public key), the `key`/`value` pairs are ecosystem-specific strings, and the `receipt` is unrefutable proof of a credential.
+`ReceiptType` is a single byte that identifies the format of the receipt, `leaf owner` is the credential issuer (e.g. OIDC identity issuer, public key), `message` is the SHA-256 digest of the data to sign, the `name`/`value` pairs are ecosystem-specific strings, and the `receipt` is unrefutable proof of a credential.
 
-For Sigstore, the ecosystem-specific strings will be OIDs mapped to values, mirroring Fulcio certificate extensions. For provenance values, the log will standardize token claims across CI providers exactly as Fulcio does.
+For Sigstore, the ecosystem-specific strings will mirror Fulcio certificate extensions, using readable names such as `issuer`, `identity` and `source-repository-uri` rather than OIDs. For provenance values, the log will standardize token claims across CI providers exactly as Fulcio does.
 
-We will also include a hash of the credential as a receipt. For a public key, this credential will be a signature. For an identity token, there is no credential hash because the credential is short-lived and not stored with the artifact, and so the receipt will be 32 `0x00` bytes. We discuss [below](#non-repudiation-&-credential-verifiability) an alternative using a zero-knowledge proof of a credential.
+We will also include a hash of the credential as a receipt. For a public key, the receipt is the signature. An identity token can't be published, so its receipt is the empty string and the leaf ends in `SHA-256("")`. We discuss [below](#non-repudiation-&-credential-verifiability) an alternative using a zero-knowledge proof of a credential.
 
 #### Leaf hash spec
 
-`root of trust` MUST be either:
+`leaf owner` MUST be either:
 
-* Issuer of the OIDC token, as a string. Value may come from `iss` JWT claim or from a specified claim populated by a federated issuer like Dex.  
-* Public key, PKIX ASN.1 DER-encoded in [SubjectPublicKeyInfo format](https://rfc-editor.org/rfc/rfc5280.html#section-4.1), prefixed with an algorithm identifier (`"ML-DSA-44"`, `"ML-DSA-65"`, or `"ML-DSA-87"`)
+* Issuer of the OIDC token, as a UTF-8 string, with receipt type `0x00`. Value may come from `iss` JWT claim or from a specified claim populated by a federated issuer like Dex.  
+* Raw 1,312-byte ML-DSA-44 public key, with receipt type `0x01`
 
-All JWT claim values will be extracted as-is without normalization. Monitors will be responsible for handling deviations, e.g. `"example.com"` vs `"Example.com"`. Provenance claims from OIDC CI tokens will be mapped to a standardized set of claims as per the [current Fulcio specification](https://github.com/sigstore/fulcio/blob/main/docs/oid-info.md#mapping-oidc-token-claims-to-fulcio-oids). All claim values will be treated as strings. Numbers will be converted to strings, and boolean values will be converted to `"1"` and `"0"`.
+All JWT claim values will be extracted as-is without normalization. Monitors will be responsible for handling deviations, e.g. `"example.com"` vs `"Example.com"`. Provenance claims from OIDC CI tokens will be mapped to a standardized set of claims as per the [current Fulcio specification](https://github.com/sigstore/fulcio/blob/main/docs/oid-info.md#mapping-oidc-token-claims-to-fulcio-oids). All claim values will be treated as strings. Numbers will be converted to decimal strings, and boolean values will be converted to `"true"` and `"false"`.
 
-Key/value pairs will be sorted lexicographically by the digest of the key.
+Names must be distinct. Name/value pairs will be sorted lexicographically by `Hash(Hash(name))`.
+
+#### Signed payload
+
+With a managed key, the client signs the spec name followed by all of the leaf bytes before the receipt hash:
+
+```
+"c2sp.org/idleaf-tlog" || 0x00 ||
+0x01 || SHA256(0x01 || pub) || SHA256(m)
+[|| SHA256(SHA256("context")) || SHA256(ctx)]
+```
+
+The first `0x01` is the leaf version and the second is the ML-DSA-44 receipt type. `pub` is the raw public key, and `m` is `SHA256(artifact)`, or `SHA256(PAE)` for a DSSE. The last line is only present when the client sets a context, where `ctx` is the SHA-256 digest of the context value.
+
+#### Receipt storage
+
+The leaf only contains the hash of a receipt, so signatures from managed keys must be stored outside of the log's entries. Rekor doesn't store them yet.
+
+We still need to decide where signatures are stored, how long they are kept, and how monitors will fetch them. This may not be ready when the production instance launches.
 
 #### API
 
 The API will accept the following credentials:
 
-* Public key & signature, for ML-DSA-44, ML-DSA-65 and ML-DSA-87  
+* Public key & signature, for ML-DSA-44 only (see [ML-DSA parameter sets](#ml-dsa-parameter-sets))  
 * OpenID Connect identity tokens  
-  * Initially, the log will support OIDC tokens signed by classical crypto or PQC. Once there is widespread adoption of ML-DSA signed tokens, we will disallow any classically signed tokens. This is discussed more [below](#oidc-identity-provider).
+  * Initially, the log will only support OIDC tokens signed by classical crypto. We will add support for ML-DSA signed tokens once a public OIDC provider issues them. Once there is widespread adoption of ML-DSA signed tokens, we will disallow any classically signed tokens. This is discussed more [below](#oidc-identity-provider).
 
-The API will return a [c2sp.org/tlog-proof](http://c2sp.org/tlog-proof) (more discussed [below](#bundle-with-c2sp.org/tlog-proof)).
+Clients find the log through the signing configuration, where it is listed in `rekorTlogUrls` with `majorApiVersion` set to 3. Clients that only support version 2 will not select it. Note that the request path is still `/api/v2/log/entries`.
 
-* Rekor will not include the canonicalized body. Clients must recompute the leaf hash from provided data, root of trust, credential, and claim key/value pairs.  
-* The proof will include the token claims as opaque `extra` data. Token claims are included as an unordered list of elements matching `key:value` separated by `\n` (`0x0a`). Both `key` and `value` are strings. The `key` is the name of the context category as specified in the leaf specification. When the credential is an identity token, all `value` strings will be the parsed identity and provenance values from the token. When the credential is a public key, the optional `value` will be the provided context as a hex-encoded digest.  
-* When verifying, clients must require at minimum the identity and issuer claim values. The list of user-provided claims will be merged with the list of log-provided claims.
+The API will return a [c2sp.org/tlog-proof](http://c2sp.org/tlog-proof) as the response body (more discussed [below](#bundle-with-c2sp.org/tlog-proof)).
+
+* Rekor will not include the canonicalized body. Clients must recompute the leaf hash from provided data, leaf owner, receipt, and claim name/value pairs.  
+* The proof will include the token claims as opaque `extra` data. Token claims are included as an unordered list of elements matching `name:value` separated by `\n` (`0x0a`), and the list is base64-encoded in the proof. Both `name` and `value` are strings. The `name` is the name of the context category as specified in the leaf specification. When the credential is an identity token, all `value` strings will be the parsed identity and provenance values from the token. When the credential is a public key, the optional `value` will be the provided context as a hex-encoded digest.  
+* When verifying, clients must require at minimum the identity and issuer claim values. Clients rebuild the leaf from the log-provided claims, and check those claims against the user-provided values.  
+* If an entry is already in the log, Rekor returns a new proof for the existing entry.
+
+The request is defined in [identity.proto](https://github.com/sigstore/rekor-tiles/blob/main/api/proto/rekor/v2/identity.proto):
 
 ```proto
-message CreateEntryRequest {
-    // Must be 32 bytes and a digest of the original data
-    bytes msg = 1;
-    oneof credential {
-        IDToken idtoken = 1;
-        PublicKey pubkey = 2;
+message PublicKeyCredential {
+    enum Algorithm {
+        ALGORITHM_UNSPECIFIED = 0;
+        // ML-DSA-44 raw 1,312-byte public key and 2,420-byte signature (FIPS 204).
+        ML_DSA_44 = 1;
     }
+
+    // The raw public key bytes used to verify the signature
+    bytes public_key = 1;
+    // The signature algorithm and key/receipt encoding
+    Algorithm algorithm = 2;
+    // The raw signature over the signed payload
+    bytes signature = 3;
+    // Optional context value. Must be a SHA-256 digest.
+    bytes context = 4;
 }
 
-message IDToken {
-    // OpenID Connect identity token, as an encoded JWT comprised of
-    // dot-separated header, payload and signature
-    // Issuer must be in a log allowlist
-    string id_token = 1;
+message OidcCredential {
+    // The raw OIDC identity token
+    string token = 1;
 }
 
-message PublicKey {
-    // RFC9881 PKIX ML-DSA public key
-    // Accepts ML-DSA-44, ML-DSA-65, ML-DSA-87
-    bytes pubkey = 1;
-    // ML-DSA signature, computed over
-    // c2sp.org/identity-transparency/v1 || 0x00 || SHA256(msg)
-    bytes sig = 2;
-    // Optional context string. Must be a 32-byte SHA-256 digest.
-    optional bytes context = 3;
-}
-
-message CreateEntryResponse {
-    // c2sp.org/tlog-proof inclusion proof and witnessed checkpoint
-    // Extra data will be a newline (0x0a) separated unordered list
-    // of context strings in the format key:value
-    string tlog_proof = 1;
+message IdentityRequestV001 {
+    oneof credential {
+        PublicKeyCredential public_key = 1;
+        OidcCredential oidc = 2;
+    }
+    // Must be a SHA-256 digest of data
+    bytes message = 3;
 }
 ```
 
@@ -348,39 +380,16 @@ There are presently two issues with signing DSSEs:
 1. DSSEs expect signatures. We've proposed a scheme that produces a different format for a signature such that none of the DSSE libraries will support verification.  
 2. For when artifact keys are used: DSSE specifies its own PAE.
 
-We've chosen to design the bundle format to break down the DSSE into its payload type, payload and an optional signature, and the Sigstore SDKs will handle verification of the proposed signature formats.
+We've chosen to design the bundle format to break down the DSSE into its payload type and payload. If there is a signature, it's stored with the verification material. The Sigstore SDKs will handle verification of the proposed signature formats.
 
 When generating a DSSE and submitting it to the log, the client will use the Pre-Auth-Encoding (PAE) from the DSSE specification as the data, submitting a hash of the PAE as the message in the log upload request.
 
 * With an OIDC token, no artifact signature is generated, as the log proof acts as a signature  
-* With a signing key, the signature should be over `c2sp.org/identity-transparency/v1 || 0x00 || SHA256(SHA256(PAE))`, with the prefix signifying an intent to log.
+* With a signing key, the signature should be over the [signed payload](#signed-payload) with `m = SHA256(PAE)`. The `c2sp.org/idleaf-tlog` prefix signifies an intent to log.
 
 When signing a DSSE without submitting to the log, the signature should be over `sigstore.dev/v1 || 0x00 || SHA256(SHA256(PAE))`, with the prefix signifying a lack of intent to submit to the log.
 
-```proto
-message DSSE{
-        string payload_type = 1;
-        bytes payload = 2;
-        // The PAE used before signing is:
-        // "DSSEv1" + SP + LEN(type) + SP + type + SP + LEN(body) + SP + body
-        // When signing, data is the PAE.
-        // Unset when submitting an identity token to the log.
-        optional Signature = 3;
-}
-
-// Note that the DSSE Pre Auth Encoding (PAE) is used, but the signature
-// scheme is Sigstore specific. The raw message is never signed, it's
-// always hashed as there is a risk otherwise to transmit large payloads
-// to an HSM.
-message Signature {
-        // The signature is computed over a domain separated message:
-        // sigstore.dev/v1 || 0x00 || SHA256(SHA256(data)) if message is not
-        // submitted to a log
-        // c2sp.org/identity-transparency/v1 || 0x00 || SHA256(SHA256(data)) if message is submitted
-        // to a log
-        bytes signature = 1;
-}
-```
+See the `Payload` and `Signature` messages in the [bundle format](#bundle-format).
 
 We also would like to work with the DSSE community to consider a special extension for tlog-proof signatures.
 
@@ -398,9 +407,9 @@ If there is a use case that we have missed, please reach out to discuss more. We
 
 We include some notes on how to support this below:
 
-* The C2SP specification would need to be updated to include certificates as a `root of trust`. The `root of trust` will be a CA certificate root subject, as a raw string (not ASN.1 encoded).  
+* The C2SP specification would need to be updated to include certificates as a credential. The `leaf owner` will be a CA certificate root subject, as a raw string (not ASN.1 encoded).  
 * For the API:  
-  * We would require the full chain be provided since the log leaf format includes the root CA certificate as the root of trust. The log must limit the chain to a reasonable number of certificates to prevent a DoS vector.  
+  * We would require the full chain be provided since the log leaf format includes the root CA certificate subject as the leaf owner. The log must limit the chain to a reasonable number of certificates to prevent a DoS vector.  
   * Not accepting the full chain is arguably an issue for monitoring with the current design. A malicious actor can create noise for a monitor by generating self-signed certificates containing any identity. Since the leaf contains the full certificate, a monitor for the public log *should* be configured with all trusted chains, defaulting to the public instance's trust root.  
   * An open question is what set of extensions should be recorded in the leaf. Like with processing JWTs, we want to be prescriptive on the set of known OIDs, both for building monitors and to prevent a DoS vector. At minimum, we should include provenance values. We could also include well-known code signing extensions like from Authenticode. This would be codified in the C2SP specification.
 
@@ -417,7 +426,7 @@ All three signing paths will be covered under the Sigstore conformance test suit
 
 ### Bundle with [c2sp.org/tlog-proof](http://c2sp.org/tlog-proof) {#bundle-with-c2sp.org/tlog-proof}
 
-All Sigstore clients support the [protobuf bundle format](https://github.com/sigstore/protobuf-specs/blob/main/protos/sigstore_bundle.proto) for the signature and verification materials. Given that we will move to a log proof as a signature, we should also adopt [c2sp.org/tlog-proof](http://c2sp.org/tlog-proof) which standardizes the format of a log index, inclusion proof, and witnessed checkpoint. Token claims would be distributed in the opaque `extra` data. Token claims are included as an unordered list of string elements matching `key:value` separated by `\n` (`0x0a`).
+All Sigstore clients support the [protobuf bundle format](https://github.com/sigstore/protobuf-specs/blob/main/protos/sigstore_bundle.proto) for the signature and verification materials. Given that we will move to a log proof as a signature, we should also adopt [c2sp.org/tlog-proof](http://c2sp.org/tlog-proof) which standardizes the format of a log index, inclusion proof, and witnessed checkpoint. Token claims would be distributed in the opaque `extra` data. Token claims are included as an unordered list of string elements matching `name:value` separated by `\n` (`0x0a`).
 
 We have previously discussed making a breaking change to the bundle format, e.g. cleaning up duplicated and unused values in `dev.sigstore.rekor.v1`. Leveraging [c2sp.org/tlog-proof](http://c2sp.org/tlog-proof) allows us to build and reuse tools across transparency ecosystems. We will replace the `TransparencyLogEntry` message with tlog-proof.
 
@@ -425,16 +434,17 @@ We could use only tlog-proof as an alternative to the Sigstore bundle. However, 
 
 #### Bundle Format
 
+The v2 bundle is defined in [sigstore_bundle_v2.proto](https://github.com/sigstore/protobuf-specs/blob/main/protos/sigstore_bundle_v2.proto). The verification material is a transparency log proof, a managed key signature, or a certificate with timestamps. Each of these includes a signature, except for a log proof for an identity token. DSSE payloads are stored without a signature. For other artifacts, the bundle doesn't include the message digest, so verifiers compute it from the artifact.
+
 ```proto
 syntax = "proto3";
+
+// This package is unstable and may change.
 package dev.sigstore.bundle.v2;
 
 import "google/api/field_behavior.proto";
 
-// https://raw.githubusercontent.com/secure-systems-lab/dsse/9c813476bd36de70a5738c72e784f123ecea16af/envelope.proto
-import "envelope.proto";
 import "sigstore_common.proto";
-import "sigstore_rekor.proto";
 
 option go_package = "github.com/sigstore/protobuf-specs/gen/pb-go/bundle/v2";
 option java_package = "dev.sigstore.proto.bundle.v2";
@@ -446,94 +456,103 @@ message TimestampVerificationData {
         repeated dev.sigstore.common.v1.RFC3161SignedTimestamp rfc3161_timestamps = 1;
 }
 
-// Note that the DSSE Pre Auth Encoding (PAE) is used, but the signature
-// scheme is Sigstore specific. The raw message is never signed, it's
-// always hashed as there is a risk otherwise to transmit large payloads
-// to an HSM.
+// The raw message is never signed; it is always hashed, as there is otherwise
+// a risk of transmitting large payloads to an HSM.
+// When signing a DSSE payload, the DSSE Pre-Authentication Encoding (PAE) is
+// used as the data, with this Sigstore-specific signature scheme.
 message Signature {
-        // The signature is computed over a domain separated message:
-        // sigstore.dev/v1 || 0x00 || SHA256(SHA256(data)) if message is not
-        // submitted to a log
-        // c2sp.org/identity-transparency/v1 || 0x00 || SHA256(SHA256(data)) if message is submitted
-        // to a log
-        bytes signature = 1;
+        // The signature is computed over a domain-separated message:
+        // - If data is not submitted to a log:
+        //   sigstore.dev/v1 || 0x00 || SHA256(SHA256(data))
+        // - If data is submitted to a log, per c2sp.org/idleaf-tlog
+        //   (all bytes of the v1 leaf entry preceding SHA256(receipt)):
+        //   c2sp.org/idleaf-tlog || 0x00 || 0x01 ||
+        //   SHA256(ReceiptType || leaf owner) || SHA256(SHA256(data)) ||
+        //   SHA256(SHA256(name1)) || SHA256(SHA256(value1)) || ... ||
+        //   SHA256(SHA256(nameN)) || SHA256(SHA256(valueN))
+        //   where 0x01 is the leaf version, ReceiptType MUST be 0x01
+        //   (ML-DSA-44), leaf owner is the raw ML-DSA-44 public key, and
+        //   optional context name-value pairs are distinct and sorted
+        //   lexicographically by SHA256(SHA256(name)).
+        bytes signature = 1 [(google.api.field_behavior) = REQUIRED];
 }
 
-message Embedded {
-        string payload_type = 1;
-        bytes payload = 2;
-        // The PAE used before signing is:
-        // "DSSEv1" + SP + LEN(type) + SP + type + SP + LEN(body) + SP + body
-        // When signing, data is the PAE.
-	 // Unset when submitting an identity token to the log.
-        optional Signature = 3;
+// Payload represents a DSSE payload as defined in https://github.com/secure-systems-lab/dsse.
+// When present in a Bundle, the signed data is the DSSE Pre-Authentication Encoding (PAE):
+// "DSSEv1" + SP + LEN(payload_type) + SP + payload_type + SP + LEN(payload) + SP + payload
+message Payload {
+        string payload_type = 1 [(google.api.field_behavior) = REQUIRED];
+        bytes payload = 2 [(google.api.field_behavior) = REQUIRED];
 }
 
-message MessageSignature {
-        dev.sigstore.common.v1.HashOutput message_digest = 1 [(google.api.field_behavior) = REQUIRED];
-        // When signing, data is the artifact.
-	 // Unset when submitting an identity token to the log.
+message TransparencyLogProof {
+        // The log proof, formatted per c2sp.org/tlog-proof.
+        // If present, the `extra` field contains the context name-value
+        // pairs needed for recreation of the leaf during
+        // verification. They are stored as an unordered list of elements
+        // matching "name:value" separated by `\n` (0x0a).
+        // The name is the context name as specified in the leaf specification.
+        // When the credential is an identity token, all value strings will be the parsed identity
+        // and provenance values from the token.
+        // When the credential is a public key with a context, the `extra` field will be
+        // "context:<hex>", where <hex> is the hex-encoded 32-byte SHA-256 context digest.
+        bytes proof = 1 [(google.api.field_behavior) = REQUIRED];
+        // Only set when the credential is a public key/signature.
+        // If a signature is part of the leaf, verifiers MUST verify the
+        // artifact's signature and confirm that the signature matches
+        // what was submitted to the log.
+        // If the artifact was signed prior to log submission, the
+        // signature is computed over the domain-separated leaf prefix
+        // defined by c2sp.org/idleaf-tlog (see Signature).
         optional Signature signature = 2;
 }
 
-message TlogProof {
-        // The log proof, formatted per c2sp.org/tlog-proof.
-        // If OIDC based submit is used, the `extra` field contains the
-        // relevant claims needed for recreation of the leaf during
-        // verification. They are stored as an unordered list of elements
-        // matching key:value separated by `\n` (0x0a). Both key and value
-        // are strings.
-        // If a signature is part of the leaf, verifiers MUST verify the
-        // the artifact's signature, and compare that the signature matches
-        // what's submitted to the log.
-        bytes proof = 1 [(google.api.field_behavior) = REQUIRED];
-        // If the artifact was signed prior to log submission.
-        // Signature is over c2sp.org/identity-transparency/v1 || 0x00 || SHA256(SHA256(data))
-        optional dev.sigstore.common.v1.PublicKeyIdentifier public_key = 2;
-}
-
 message PublicKey {
-        dev.sigstore.common.v1.PublicKeyIdentifier public_key = 1 [(google.api.field_behavior) = REQUIRED];
-        // Enables key rotation when signature is not logged
-        optional TimestampVerificationData timestamps = 2;
+        // Optional timestamps to enable key rotation when a signature is not
+        // logged (witnesses provide a counter-signature with timestamp).
+        optional TimestampVerificationData timestamps = 1;
+        // The signature over the domain-separated message for the artifact (or DSSE PAE).
+        Signature signature = 2 [(google.api.field_behavior) = REQUIRED];
 }
 
-message Cert {
-        oneof cert_data {
-                dev.sigstore.common.v1.X509Certificate certificate = 1 [(google.api.field_behavior) = REQUIRED];
-                dev.sigstore.common.v1.X509CertificateChain certificate_chain = 2 [(google.api.field_behavior) = REQUIRED];
-        }
+message Certificate {
+        // The end-entity certificate used for signing
+        dev.sigstore.common.v1.X509Certificate certificate = 1 [(google.api.field_behavior) = REQUIRED];
+        // Optional list of untrusted intermediates used for chain
+        // building. When signing with Sigstore PGI, this list MUST be empty
+        // as the intermediates are provided via the TUF root.
+        optional dev.sigstore.common.v1.X509CertificateChain intermediates = 2;
+        // Timestamps proving the signature was created during the certificate's
+        // validity period.
         TimestampVerificationData timestamps = 3 [(google.api.field_behavior) = REQUIRED];
+        // The signature over the domain-separated message for the artifact (or DSSE PAE).
+        Signature signature = 4 [(google.api.field_behavior) = REQUIRED];
 }
 
 message VerificationMaterial {
         oneof content {
-                // Signed with a raw key pair
+                // Signed with a managed key pair
                 PublicKey public_key = 1 [(google.api.field_behavior) = REQUIRED];
-                // Signed with cert + rfc3161 timestamp
-                Cert cert = 2 [(google.api.field_behavior) = REQUIRED];
-                // Logged to Rekor V3, authenticating to the log with an
-		   // identity token or public key/signature
-                TlogProof tlog_proof = 3 [(google.api.field_behavior) = REQUIRED];
+                // Signed with a key included in a certificate and RFC 3161 timestamp
+                Certificate certificate = 2 [(google.api.field_behavior) = REQUIRED];
+                // Signed by logging to Rekor, authenticating with an ID token or
+                // a public key/signature.
+                TransparencyLogProof transparency_log_proof = 3 [(google.api.field_behavior) = REQUIRED];
         }
 }
 
 message Bundle {
         // MUST be application/vnd.dev.sigstore.bundle.v2.0+json when
-        // when encoded as JSON.
+        // encoded as JSON.
         string media_type = 1;
-
         VerificationMaterial verification_material = 2 [(google.api.field_behavior) = REQUIRED];
-        oneof content {
-                MessageSignature message_signature = 3 [(google.api.field_behavior) = REQUIRED];
-                Embedded embedded_data = 4 [(google.api.field_behavior) = REQUIRED];
-        }
+        optional Payload payload = 3;
 }
 ```
 
 ### sigstore-go & other SDKs
 
-A new top-level API will be implemented that supports this new signing and verification flow. Signature verification should be done through sigstore/sigstore and theupdateframework/go-tuf which will use [filippo.io/mldsa](http://filippo.io/mldsa). Other ecosystems will be responsible for finding a suitable, well-tested and production-ready ML-DSA implementation.
+A new top-level API will be implemented that supports this new signing and verification flow. Signature verification should be done through sigstore/sigstore and theupdateframework/go-tuf, which use `crypto/mldsa`. Other ecosystems will be responsible for finding a suitable, well-tested and production-ready ML-DSA implementation.
 
 There will be 4 supported flows.
 
@@ -552,7 +571,7 @@ Signing flow for default "keyless" signing:
 2. Client initiates an OpenID Connect authentication flow and receives an identity token `tok`, or provides a token fetched out of band.  
 3. Client sends `m` and `tok` to Rekor.  
 4. Rekor parses `tok` and extracts the issuer `iss`. Rekor fetches `iss` public keys from a well-known endpoint and caches them locally. If `iss` is not in an allowlist, Rekor rejects the token.  
-5. Rekor verifies `tok` using the public keys. Rekor rejects unverifiable tokens.  
+5. Rekor verifies `tok` using the public keys, and checks its expiration and audience. Rekor rejects unverifiable tokens.  
 6. Rekor extracts all relevant claims from `tok`, in particular `sub`/`email` and CI-specific claims. Rekor will standardize claims across CI providers using the [same mapping](https://github.com/sigstore/fulcio/blob/main/docs/oid-info.md#mapping-oidc-token-claims-to-fulcio-oids) from Fulcio.  
 7. Rekor generates a leaf hash as per the [identity-based transparency log spec](https://github.com/C2SP/C2SP/pull/244). Rekor provides this hash to the Tessera backend.  
 8. Once integrated and a witnessed checkpoint is generated, Rekor requests an inclusion proof. Rekor constructs a [c2sp.org/tlog-proof](http://c2sp.org/tlog-proof) with the proof, checkpoint, and token claims, and returns it to the client.  
@@ -565,8 +584,8 @@ Verification flow:
    1. Signatures from log and witnesses  
    2. Meets defined [witness policy](https://github.com/C2SP/C2SP/pull/233)  
 3. Client mandates user provides `subject` and `issuer`. Optionally, users may provide additional provenance values.  
-4. Client computes leaf hash as per the [spec](https://github.com/C2SP/C2SP/pull/244), with `0x00{32}` as the receipt digest. User-provided claim values must override values parsed from the `extra` data.  
-   1. `0x00{32}` denotes a receipt-less inclusion proof. For OIDC token signatures, no receipt will be provided. We discuss later on future work to provide a zero-knowledge proof as a receipt for processing a valid OIDC token.  
+4. Client computes leaf hash as per the [spec](https://github.com/C2SP/C2SP/pull/244), from receipt type `0x00`, the issuer, `m`, the names and values in the `extra` data, and `SHA-256("")` as the receipt digest. Client checks the `extra` values against the user-provided values.  
+   1. Receipt type `0x00` denotes a receipt-less inclusion proof. For OIDC token signatures, no receipt will be provided. We discuss later on future work to provide a zero-knowledge proof as a receipt for processing a valid OIDC token.  
 5. Client verifies inclusion proof
 
 ##### Note on Token Replay
@@ -583,10 +602,10 @@ Signing flow for managed keys:
 1. Client is configured to use `priv`/`pub`  
 2. Client computes `m=SHA256(artifact)`  
 3. Optionally, using a user-provided context value, client computes `ctx = SHA256(context value)`  
-4. Client generates ML-DSA signature `s` with `priv` over `c2sp.org/identity-transparency/v1 || 0x00 || SHA256(m)`. If `ctx` is set, the signature is over `c2sp.org/identity-transparency/v1 || 0x00 || SHA256(m) || SHA256(SHA256("context")) || SHA256(ctx)`  
+4. Client generates ML-DSA signature `s` with `priv` over the [signed payload](#signed-payload), which includes `pub`, `m` and optionally `ctx`  
 5. Client sends `s`, `pub` and `m` and optionally `ctx` to Rekor  
-6. Rekor computes `d = c2sp.org/identity-transparency/v1 || 0x00 || SHA256(m)`, or with `ctx`, `d = c2sp.org/identity-transparency/v1 || 0x00 || SHA256(m) || SHA256(SHA256("context")) || SHA256(ctx)`, and runs `ML-DSA-Verify(d, s, pub)`. Rekor rejects any entry with an invalid signature.  
-7. Rekor generates a leaf hash as per the [identity-based transparency log spec](https://github.com/C2SP/C2SP/pull/244), with the root of trust being `SHA256(pub)`. Rekor provides this hash to the Tessera backend.  
+6. Rekor computes the same payload `d` and runs `ML-DSA-Verify(d, s, pub)`. Rekor rejects any entry with an invalid signature.  
+7. Rekor generates a leaf hash as per the [identity-based transparency log spec](https://github.com/C2SP/C2SP/pull/244), with receipt type `0x01`, `pub` as the leaf owner and `s` as the receipt. Rekor provides this hash to the Tessera backend.  
 8. Once integrated and a witnessed checkpoint is generated, Rekor requests an inclusion proof. Rekor constructs a [c2sp.org/tlog-proof](http://c2sp.org/tlog-proof) with the proof, checkpoint, and token claims, and returns it to the client.  
 9. Client returns proof to caller
 
@@ -596,8 +615,8 @@ Verification flow:
 2. Client verifies checkpoint:  
    1. Signatures from log and witnesses  
    2. Meets defined [witness policy](https://github.com/C2SP/C2SP/pull/233)  
-3. Client verifies the "receipt", the artifact signature `s` with `pub` over `c2sp.org/identity-transparency/v1 || 0x00 || SHA256(SHA256(artifact))`, or when client is configured with a context string, `c2sp.org/identity-transparency/v1 || 0x00 || SHA256(m) || SHA256(SHA256("context")) || SHA256(SHA256(context string))`  
-4. Client computes leaf hash as per the [identity-based transparency log spec](https://github.com/C2SP/C2SP/pull/244)  
+3. Client verifies the "receipt", the artifact signature `s` with `pub` over the [signed payload](#signed-payload). The payload includes the context when the client is configured with a context string.  
+4. Client computes leaf hash as per the [identity-based transparency log spec](https://github.com/C2SP/C2SP/pull/244), using `SHA256(s)` as the receipt digest  
 5. Client verifies inclusion proof
 
 #### PKI signatures with OIDC tokens
@@ -649,7 +668,7 @@ Verification flow:
 
 ### OIDC Identity Provider {#oidc-identity-provider}
 
-We propose accepting either classically signed or PQC identity tokens. Unfortunately, there has been almost no movement around updating OpenID Connect for PQC. The specification is flexible and allows any algorithm identifiers, but implementers are unlikely to support PQC any time soon without the specification explicitly defining an identifier.
+We propose accepting either classically signed or PQC identity tokens. The log only accepts classically signed tokens today, and support for ML-DSA signed tokens is blocked on a public OIDC provider issuing them. Unfortunately, there has been almost no movement around updating OpenID Connect for PQC. The specification is flexible and allows any algorithm identifiers, but implementers are unlikely to support PQC any time soon without the specification explicitly defining an identifier.
 
 We have chosen to not block on this, as there are no known timelines for OpenID Connect adopting ML-DSA. Once a significant number of identity providers are issuing ML-DSA signed tokens, we can announce the deprecation of any non-PQC identity providers for the public instance and begin to accept only ML-DSA signed tokens.
 
@@ -657,19 +676,21 @@ The threat model does not change if Rekor accepts classical or PQC tokens. If th
 
 We will engage with public identity providers where we have an existing community connection, starting with Google for user and workload identity credentials and GitHub for CI credentials. We will primarily focus on CI identity providers. CI identity providers do not have to adhere to the OpenID Connect specification, as they only need to issue OIDC-compliant tokens and provide an OIDC-compliant public keys endpoint.
 
-In order to support identity federation with Dex, we could create a temporary fork of Dex and patch in support for ML-DSA. We will need to also fork go-jose to implement the [ML-DSA JOSE spec](https://datatracker.ietf.org/doc/rfc9964/), though support for ML-DSA is [planned](https://github.com/go-jose/go-jose/issues/194). However, supporting ML-DSA in Dex does not improve the overall threat model, as Dex would still be accepting classically signed tokens. We will deprioritize this work and not include it in the scope of an MVP.
+In order to support identity federation with Dex, we could create a temporary fork of Dex and patch in support for ML-DSA. go-jose already supports the [ML-DSA JOSE spec](https://datatracker.ietf.org/doc/rfc9964/). However, supporting ML-DSA in Dex does not improve the overall threat model, as Dex would still be accepting classically signed tokens. We will deprioritize this work and not include it in the scope of an MVP.
 
 ### TUF
 
 We will create a second TUF repository to house a new TUF root signed exclusively with ML-DSA. We will not use the existing production root to distribute ML-DSA infrastructure keys, nor will we use the new TUF root to distribute classical crypto keys. These TUF repositories will be independent of one another. This means that we will have to hold a root signing event, streamed live, recorded, and if possible completed in person.
 
-[Work is already underway](https://github.com/theupdateframework/taps/pull/195/) to update the TUF specification for ML-DSA. The linked PR proposes TAP21, with a scheme and keytypes for ML-DSA, along with a pre-hashing scheme to hash data before signing. TUF clients (e.g. go-tuf, python-tuf) will need to be updated to support TAP21.
+Applications that support both classical and PQC signatures will need to use both TUF repositories. By default, Cosign will initialize both and fail if either can't be initialized. It will verify v1 bundles against the trust root from the classical repository, and v2 bundles against the trust root from the PQC repository. We recommend that other applications do the same.
+
+[TAP 21](https://github.com/theupdateframework/taps/blob/master/tap21.md) updates the TUF specification for ML-DSA and was accepted in October 2026. It adds a scheme and keytypes for ML-DSA, along with a pre-hashing scheme to hash data before signing. go-tuf supports TAP 21, and the [staging PQC repository](https://github.com/sigstore/v2-root-signing-staging) uses it. Other TUF clients will need to be updated.
 
 ### Infrastructure
 
-We will leverage all of the existing infrastructure work that was completed for Rekor v2 to deploy a multi-region PQC Rekor. There should be no changes needed to terraform-modules. We will need to decide if we publish a new Helm chart or if we create a major revision of the existing rekor-tiles chart. Publishing a new chart would allow us to continue to update the previous chart for private deployers.
+We will leverage all of the existing infrastructure work that was completed for Rekor v2 to deploy a multi-region PQC Rekor. In terraform-modules, PQC Rekor has its own global load balancer, dashboards and SLOs. We use the existing rekor-tiles Helm chart, which has a setting to run the identity log.
 
-The transport should also be quantum-resistant, so we will enable PQC key exchange algorithms for TLS in the [GCP load balancer](https://docs.cloud.google.com/load-balancing/docs/post-quantum-tls).
+The transport should also be quantum-resistant, so we will enable PQC key exchange algorithms for TLS in the [GCP load balancer](https://docs.cloud.google.com/load-balancing/docs/post-quantum-tls). PQC key exchange needs TLS 1.3, which is the default minimum version for PQC Rekor. GCP can't be configured to refuse classical key exchange, so clients that don't support PQC key exchange can still connect.
 
 ## External blockers
 
@@ -691,7 +712,7 @@ Yet another alternative is to continue using the YubiKey PIV modules until real 
 
 ### OpenID Connect
 
-As noted [above](#oidc-identity-provider), we will engage with public identity providers where we have an existing community connection, starting with Google for user and workload identity credentials and GitHub for CI credentials. Until then, we will support both classically signed and PQC signed identity tokens.
+As noted [above](#oidc-identity-provider), we will engage with public identity providers where we have an existing community connection, starting with Google for user and workload identity credentials and GitHub for CI credentials. Until then, the log will only accept classically signed identity tokens.
 
 ### Witnessing
 
@@ -741,15 +762,15 @@ We need to provide a solution for private deployments for PQC. We propose one of
    3. The log would not be witnessed, which means split-views are possible. However, this is no different from a deployment with a CA without transparency. Additionally, this opens up the door to a log being witnessed. A private log can be witnessed without providing the log leaf contents, so there is no leakage of private information, even if it's just hashes in the leaf. There are active discussions in the [witnessing community](https://witness-network.org) about paid offerings to witness private logs, and organizations that want their private logs witnessed should reach out to the community.  
 2. Support a code signing certificate setup with a CA and timestamp authority with no log.  
    1. Concretely, this means that a signing event generates 1 artifact signature, 1 ephemeral public key, 1 CA signature, and 1 signed timestamp. For ML-DSA signatures, this would produce a large signature bundle.  
-   2. Go will support [RFC9881](https://datatracker.ietf.org/doc/rfc9881/) algorithm identifiers in Go 1.27. Temporarily, we would have to fork parts of `crypto/x509` to support ML-DSA certificate generation and parsing.  
-   3. Additionally, we would have to update the core timestamping libraries for [RFC9882](https://datatracker.ietf.org/doc/rfc9882/).  
+   2. Go supports [RFC9881](https://datatracker.ietf.org/doc/rfc9881/) algorithm identifiers as of Go 1.27, so ML-DSA certificates don't need a fork of `crypto/x509`.  
+   3. The Timestamp Authority supports ML-DSA signed timestamps, following [RFC9882](https://datatracker.ietf.org/doc/rfc9882/).  
    4. Web PKI is making significant changes by adopting a radically different approach to PKIs for TLS using [Merkle Tree Certificates](https://datatracker.ietf.org/doc/draft-ietf-plants-merkle-tree-certs/) (MTC). MTC is an option for private deployments (discussed in [this talk](https://www.youtube.com/watch?v=0nQQbj5SSlA&t=4817s)). However MTC comes with a lot of unnecessary complexity for private code signing, such as landmarks and subtrees. MTC was designed specifically for Web PKI needs, and so we are reluctant to adopt it in Sigstore SDKs.
 
 Note that (1) requires more infrastructure (a database), whereas (2) requires two services but each is trivially scalable. We will seek feedback from private deployers if log infrastructure is acceptable.
 
 The suggestion for private deployments at this time is to **deploy a private transparency log**. We will work with known private deployers to better understand their requirements and identify any unique needs where this setup wouldn't work.
 
-We also recognize the value of simple-to-deploy services, and while we do think Tessera-based logs are easy to deploy and maintain, we are aware of some organizations that do not want to operate logs yet or that already have operational experience with maintaining CAs.  Concurrently, we will update Fulcio and the Timestamp Authority to support ML-DSA certificates and timestamps. Note that there are no plans to have a public deployment of Fulcio and the TSA, these services would be exclusively for private deployments.
+We also recognize the value of simple-to-deploy services, and while we do think Tessera-based logs are easy to deploy and maintain, we are aware of some organizations that do not want to operate logs yet or that already have operational experience with maintaining CAs.  Fulcio and the Timestamp Authority support ML-DSA certificates and timestamps for these deployments. Both have an `--experimental-enable-pqc` flag, which will be removed once the SDKs and bundle format are stable. Note that there are no plans to have a public deployment of Fulcio and the TSA, these services would be exclusively for private deployments.
 
 Summarizing, there would be three signing paths supported by clients:
 
@@ -761,9 +782,11 @@ Summarizing, there would be three signing paths supported by clients:
 
 The public instance will remain active until **2029**, unless there are further advancements in a CRQC at which point the timeline will be expedited. The public instance maintainers will commit to maintaining the infrastructure, including bug and security fixes, though we do not plan to develop any new features. We will announce the 2029 turndown of the public instance when we launch a production-ready PQC public instance.
 
-The production-ready PQC public instance is currently targeted for mid-2027. Pending client development, we may be able to expedite this to late 2026 or early 2027\.
+The production-ready PQC public instance is currently estimated for early 2027. This depends on finalizing the leaf and bundle formats.
 
-The public instance will not switch clients to automatically use the PQC instance. Using the PQC instance will be opt-in, where users configure their clients to use the PQC TUF root. After the production-ready PQC instance is deployed, around mid-late 2027 we will release new major client revisions that default to using the PQC instance. We will continue to support older client versions, but will encourage adoption of the new client version that supports signing and verification with ML-DSA.
+The public instance will not switch SDK users to automatically use the PQC instance. Using the PQC instance will be opt-in, where users configure their clients to use the PQC TUF root. After the production-ready PQC instance is deployed, around mid-late 2027 we will release new major SDK revisions that default to using the PQC instance. We will continue to support older client versions, but will encourage adoption of the new client version that supports signing and verification with ML-DSA.
+
+Applications may sign with PQC by default once the production PQC TUF repository exists and they can verify both classical and PQC signatures. Cosign will do this when a PQC TUF repository is configured, with an option to fall back to classical signing. This can be in a minor release, since Cosign will verify both. Older verifiers can't read v2 bundles, so signers should check that their verifiers have been updated.
 
 ### Existing Rekor v2 Deployment
 
